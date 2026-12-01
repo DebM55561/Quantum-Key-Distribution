@@ -1,0 +1,14 @@
+line-length = 120
+target-version = "py311"
+
+[lint]
+select = ["E", "F", "W", "I", "B"]
+# Long lines in tests (parametrized payloads, hex vectors) are fine.
+per-file-ignores = { "tests/*" = ["E501"] }
+
+[lint.flake8-bugbear]
+# FastAPI's dependency-injection idiom calls these in argument defaults.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]
+
+[lint.isort]
+known-first-party = ["app"]

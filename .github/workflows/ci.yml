@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"  # nightly: also runs the thorough property tests
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: engine
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: engine/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+
+  test:
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: engine/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      # Fast tests plus the statistical regression tests (marked "slow"); about 30 s in total.
+      - run: pytest --cov=app --cov-report=term-missing --cov-report=xml --cov-fail-under=95
+      - uses: actions/upload-artifact@v4
+        if: matrix.python-version == '3.12'
+        with:
+          name: coverage-xml
+          path: engine/coverage.xml
+
+  # Oldest dependency versions the requirements allow: catches use of newer APIs than we declare.
+  test-lowest:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install uv
+      - run: uv pip install --system --resolution lowest-direct -r requirements-dev.txt
+      - run: pytest
+
+  # Heavier hypothesis run (500 examples per property, not derandomized). Nightly and on demand only.
+  thorough:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: engine/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pytest tests/test_properties.py --hypothesis-profile=thorough
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t bb84-engine:ci .
+      - name: Smoke test the container
+        run: |
+          docker run -d --name engine -p 8000:8000 bb84-engine:ci
+          for i in $(seq 1 20); do curl -fs http://127.0.0.1:8000/health && break || sleep 1; done
+          curl -fs http://127.0.0.1:8000/health
+          curl -fs -X POST http://127.0.0.1:8000/api/simulation/run \
+            -H 'content-type: application/json' -d '{"num_qubits": 20000, "seed": 1}' | grep -q '"status":"secure"'
+          docker logs engine
